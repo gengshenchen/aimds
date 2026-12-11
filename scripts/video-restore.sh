@@ -1,20 +1,23 @@
 #!/bin/bash
-# 老视频 AI 修复流水线 v3.1（Mac / NVIDIA / 云GPU 统一版）
+# 老视频 AI 修复流水线 v3.2（Mac / NVIDIA / 云GPU 统一版）
 # 用法:   ./video-restore.sh <剧名文件夹或单个视频> [输出目录]
 # 环境变量:
 #   SR_MODEL   超分模型，默认 upscayl-lite-4x（快、人脸自然）
 #              可选 realesrgan-x4plus（细节版，慢约13倍）、realesr-animevideov3-x3 等
 #   SR_SCALE   超分倍率，默认按模型名结尾 -x2/-x3/-x4 推断（其余按 4）
-#   PRE43_UP=1 4:3 片源先 lanczos 放大到 854x640 再超分（2026-12 对比里细节最多、边缘干净的流程，见 runbook §10.3）
+#   PRE43_UP   4:3 类片源(宽高比<1.5)是否先 lanczos 放大到 854x640 再超分: 默认 1 = 是
+#              (2026-12-11 对比六种流程后选定的流程③, 细节最多、边缘干净, 见 runbook §10.3); 设 0 = 按原尺寸超分(更软)
 #   RE_BIN     自定义 realesrgan-ncnn-vulkan 可执行文件路径
 #   TOOL_DIR   Mac 上 sr_tool 目录（含二进制和全套模型），默认 ~/gezai_restore/sr_tool
 #   TILE/JOBS  手动覆盖自动调优（如 TILE=256 降显存）
 #   CRF        输出质量（默认 17；空间紧张可用 20，体积约省 55%）
 #   NOISE_S    颗粒强度 alls（默认 3；2 约再省 20-30%，颗粒感略减）
-# 三阶段: ffmpeg 清洗(deblock+hqdn3d→放进 854x480) → Real-ESRGAN 超分 → 等比放进 1920x1080, x264 crf17+颗粒
+# 三阶段: ffmpeg 清洗(deblock+hqdn3d→放进 854x480; 4:3 类→放大到 854x640) → Real-ESRGAN 超分 → 1920x1080(4:3 类 1440x1080), x264 crf17+颗粒
 # 断点续跑: 输出已存在则跳过；.stage1_done 跳过抽帧；frames_out 数量不够才跑超分；换模型/倍率自动重跑超分
 #
-# v3.1 (2026-12-11) —— 来自 2026-11~12 批量生产 392 集的教训，详见 runbook §10：
+# v3.2 (2026-12-11): 4:3 类片源默认先放大到 854x640 再超分(流程③); 收尾尺寸写死(16:9 → 1920x1080, 4:3 → 1440x1080), 不靠
+#   force_original_aspect_ratio 的取整(ffmpeg 4.4 和 7 的结果不一样); 帧序列按方形像素存(setsar=1)
+# v3.1 (2026-12-11) —— 来自 2026-11~12 批量生产 311 集的教训，详见 runbook §10：
 #   - 倍率跟模型走（原来写死 -s 4，realesr-animevideov3-x3 这类模型跑不对）
 #   - 画幅自适应：清洗阶段等比放进 854x480、合成阶段等比放进 1920x1080
 #       16:9 片源结果与 v3 完全相同（854x480 → 1920x1080）；4:3 片源输出 1440x1080，不再被横向拉宽
@@ -25,6 +28,7 @@
 set -uo pipefail
 SRC="${1:?Usage: video-restore.sh <folder-or-file> [outdir]}"
 SR_MODEL="${SR_MODEL:-upscayl-lite-4x}"
+PRE43_UP="${PRE43_UP:-1}"
 case "$SR_MODEL" in
   upscayl-lite-4x) SPF=1 ;;      # 秒/帧基准: Apple M1
   realesrgan-x4plus) SPF=13 ;;
@@ -143,7 +147,6 @@ for f in "${FILES[@]}"; do
   expect=$(awk -v d="$dur" -v f="$fps_in" 'BEGIN{split(f,a,"/"); if (a[2]=="" || a[2]==0 || d=="" || d+0<=0) {print 0; exit}; printf "%d", d*a[1]/a[2]+0.5}')
   width=$(ffprobe -v error -select_streams v:0 -show_entries stream=width -of default=nw=1:nk=1 "$f" 2>/dev/null)
   height=$(ffprobe -v error -select_streams v:0 -show_entries stream=height -of default=nw=1:nk=1 "$f" 2>/dev/null)
-  aspect=$(awk -v w="$width" -v h="$height" 'BEGIN{ if (w+""=="" || h+""=="" || h+0<=0) print 0; else printf "%.4f", w/h }')
 
   # 片源预检①: 原片里的零空洞（文件没写完整）
   if have_holes; then
@@ -151,13 +154,16 @@ for f in "${FILES[@]}"; do
     case "$h" in OK) ;; *) bad_source "zero-hole scan: $h"; continue ;; esac
   fi
 
-  # 阶段1: 清洗 + 等比放进 854x480（16:9 即降到真实信息量；4:3 片源保持 640x480 不变形）
-  #        PRE43_UP=1 时 4:3 片源放进 854x640（先放大再超分，细节更多，见 runbook §10.3）
-  PRE_W=854; PRE_H=480
-  if [ "${PRE43_UP:-0}" = "1" ] && awk -v a="$aspect" 'BEGIN{exit !(a>0 && a<1.5)}'; then PRE_H=640; fi
+  # 阶段1: 清洗 + 放进 854x480 框
+  # 4:3 类片源先放大到 854x640 再超分(流程③, 默认); 其余等比放进 854x480。PRE 同时决定收尾宽度 OUT_W
+  PRE="854:480:force_original_aspect_ratio=decrease:force_divisible_by=2"; OUT_W=1920
+  if [ -n "$width" ] && [ -n "$height" ] && [ "$height" -gt 0 ] && [ $(( width * 1000 / height )) -lt 1500 ]; then
+    OUT_W=1440                              # 4:3 类片源: 收尾 1440x1080
+    [ "$PRE43_UP" = "1" ] && PRE="854:640"  # 默认先放大到 854x640 再超分(流程③)
+  fi
   if [ ! -f "$W/.stage1_done" ]; then
     ffmpeg -hide_banner -y -i "$f" \
-      -vf "deblock=filter=weak,hqdn3d=1.5:1.5:4:4,scale=${PRE_W}:${PRE_H}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos" \
+      -vf "deblock=filter=weak,hqdn3d=1.5:1.5:4:4,scale=${PRE}:flags=lanczos,setsar=1" \
       -start_number 0 "$W/frames_in/%06d.png" >"$xl" 2>&1 || { bad_source "ffmpeg could not extract (see $xl)"; continue; }
     touch "$W/.stage1_done"
   fi
@@ -177,7 +183,7 @@ for f in "${FILES[@]}"; do
   echo "  frames: $n_in, ETA ~$(awk "BEGIN{printf \"%.1f\", $n_in*$SPF/3600}")h"
 
   # 阶段2: Real-ESRGAN（换模型或倍率自动重跑，绝不混用不同模型的输出）
-  if [ -f "$W/.model" ] && [ "$(cat "$W/.model")" != "$SR_MODEL x$SR_SCALE" ]; then
+  if [ -f "$W/.model" ] && [ "$(cat "$W/.model")" != "$SR_MODEL x$SR_SCALE $PRE" ]; then
     echo "  NOTE: switching model, redo SR stage"; rm -f "$W"/frames_out/*
   fi
   n_out=$(ls "$W/frames_out" 2>/dev/null | wc -l | tr -d ' ')
@@ -185,17 +191,17 @@ for f in "${FILES[@]}"; do
     "$RE_BIN" -i "$W/frames_in" -o "$W/frames_out" -m "$MODELS_DIR" \
        -n "$SR_MODEL" -s "$SR_SCALE" -t "$TILE" -f jpg -j "$JOBS" >> "$R/logs/${SERIES}__${base}.log" 2>&1 \
       || { echo "  FAIL sr, see logs"; exit 1; }
-    echo "$SR_MODEL x$SR_SCALE" > "$W/.model"
+    echo "$SR_MODEL x$SR_SCALE $PRE" > "$W/.model"
   fi
   n_out=$(ls "$W/frames_out" 2>/dev/null | wc -l | tr -d ' ')
 
-  # 阶段3: 等比放进 1080p + 轻颗粒 + 原音轨；先写 .part，校验通过才改名
+  # 阶段3: 收到 1080p(16:9 → 1920x1080; 4:3 预放大过的 → 1440x1080) + 轻颗粒 + 原音轨；先写 .part，校验通过才改名
   fps=$(ffprobe -v error -select_streams v:0 -show_entries stream=r_frame_rate -of csv=p=0 "$f")
   ac=$(ffprobe -v error -select_streams a:0 -show_entries stream=codec_name -of csv=p=0 "$f")
   if [ "$ac" = "aac" ]; then A="-c:a copy"; else A="-c:a aac -b:a 160k"; fi
   part="$out.part"
   ffmpeg -hide_banner -y -framerate "$fps" -i "$W/frames_out/%06d.jpg" -i "$f" \
-    -vf "scale=1920:1080:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos,noise=alls=${NOISE_S:-3}:allf=t" \
+    -vf "scale=${OUT_W}:1080:flags=lanczos,noise=alls=${NOISE_S:-3}:allf=t" \
     -map 0:v -map "1:a?" -c:v libx264 -crf ${CRF:-17} -preset medium -pix_fmt yuv420p $A -f mp4 "$part" \
     || { echo "  FAIL mux"; rm -f "$part"; exit 1; }
   sync

@@ -1,6 +1,10 @@
 #!/bin/bash
-# batch-driver2.sh v3.6 — 双车道流水线(抽帧 → 超分 → 编码 → 拷盘并校验)
+# batch-driver2.sh v3.7 — 双车道流水线(抽帧 → 超分 → 编码 → 拷盘并校验)
 #
+# v3.7 (2026-12-11): 4:3 类片源(宽高比 < 1.5)抽帧时先 lanczos 放大到 854x640 再超分(流程③), 输出 1440x1080。
+#   2026-12-11 用陈三五娘第 1 集对比了六种流程: 原尺寸 X3 干净但偏软; 854x640 预放大细节明显多、边缘干净;
+#   960x720 预放大最锐但有淡白边; upscayl-lite-4x 有油画感; 不去噪则噪点都在。用户选了这一种。
+#   16:9 片源完全不受影响(仍是 854x480 → x3 → 1920x1080)。日志里会写一行 PRESCALE。
 # v3.6 (2026-12-10, 为第二批而改):
 #   - 片源根目录可以有多个(SRC_BASES): /mnt/e/杨丽花 /mnt/e/叶青; 跳过 ._ 开头的文件(macOS 的附属文件)
 #   - 画幅自适应: 等比缩进 854x480 再 x3 → 16:9 片源和以前完全一样(854x480 → 1920x1080);
@@ -74,7 +78,7 @@ fi
 if [ "${1:-}" = "--list" ]; then cat "$LIST"; exit 0; fi
 TOTAL=$(wc -l < "$LIST" 2>/dev/null | tr -dc '0-9')
 case "$TOTAL" in ''|*[!0-9]*) log "ABORT 清单 $LIST 读不了"; exit 1 ;; esac
-log "PIPE_START v3.6 crf=$CRF noise=$NOISE model=$SR_MODEL 待修=$TOTAL 集"
+log "PIPE_START v3.7 crf=$CRF noise=$NOISE model=$SR_MODEL 待修=$TOTAL 集"
 [ "$TOTAL" -eq 0 ] && { log "PIPE_ALL_DONE"; exit 0; }
 log "清单: $(cut -d'|' -f1,3 "$LIST" | tr '\n' ';' | cut -c1-2000)"
 
@@ -170,10 +174,25 @@ extract_ep() { # series file base
   expect=$(python3 -c 'import sys
 d=float(sys.argv[1]); n,_,x=sys.argv[2].partition("/")
 print(int(round(d*float(n)/float(x))) if x not in ("","0") else "")' "$dur" "$fps" 2>/dev/null)
-  # 画幅自适应: 等比缩进 854x480(16:9 → 854x480 与以前完全相同; 4:3 → 640x480)
+  # 画幅自适应 + 4:3 的预放大(流程③, 2026-12-11 用户看过对比后选定):
+  #   16:9        → 等比放进 854x480(与 311 集那批完全相同: 854x480 → x3 → 1920x1080)
+  #   宽高比 <1.5 → 先 lanczos 放大到 854x640 再 x3 → 1440x1080。对比里细节最多、边缘干净(基本无光晕);
+  #                 超分从 0.039 变 0.064 秒/帧, 但仍短于每集抽帧 28 分钟 + 编码 64 分钟, 整集耗时不变
+  #   其他比例    → 等比放进 854x480
+  #   setsar=1: 帧序列一律按方形像素存
+  #   收尾尺寸在 finish_ep 里写死(16:9 → 1920x1080, 预放大过的 4:3 → 1440x1080); 工作目录里的 .pre43 记住这一集是哪一种
+  local w h scl
+  w=$(ffprobe -v error -select_streams v:0 -show_entries stream=width -of csv=p=0 "$f" 2>/dev/null | tr -dc '0-9')
+  h=$(ffprobe -v error -select_streams v:0 -show_entries stream=height -of csv=p=0 "$f" 2>/dev/null | tr -dc '0-9')
+  if [ -n "$w" ] && [ -n "$h" ] && [ "$h" -gt 0 ] && [ $(( w * 1000 / h )) -lt 1500 ]; then
+    scl="854:640"; touch "$W/.pre43"
+    log "PRESCALE $series/$base: ${w}x${h} 是 4:3 类片源 → 先放大到 854x640 再超分(流程③)"
+  else
+    scl="854:480:force_original_aspect_ratio=decrease:force_divisible_by=2"; rm -f "$W/.pre43"
+  fi
   : > "$xl"
   ffmpeg -hide_banner -y -i "$f" </dev/null \
-    -vf "deblock=filter=weak,hqdn3d=1.5:1.5:4:4,scale=854:480:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos" \
+    -vf "deblock=filter=weak,hqdn3d=1.5:1.5:4:4,scale=${scl}:flags=lanczos,setsar=1" \
     -start_number 0 "$W/frames_in/%06d.png" >> "$xl" 2>&1
   local rc=$? n errs tol
   n=$(ls "$W/frames_in" | wc -l)
@@ -212,9 +231,12 @@ finish_ep() { # series file base : 等SR → 编码 → 查成品 → 拷盘(校
     if [ "$ac" = "aac" ]; then A="-c:a copy"; else A="-c:a aac -b:a 160k"; fi
     log "ENCODE $series/$base crf=$CRF"
     : > "$el"
-    # 等比放进 1920x1080: 16:9 → 1920x1080(与以前完全相同); 4:3 → 1440x1080
+    # 收尾尺寸写死, 不靠 force_original_aspect_ratio 的取整(ffmpeg 4.4 和 7 的结果不一样):
+    #   16:9 → scale=1920:1080(与以前那 311 集的编码参数完全相同);  4:3 预放大过的 → scale=1440:1080(2562x1920 → 1440x1080, 正好 4:3)
+    local outw=1920
+    [ -f "$W/.pre43" ] && outw=1440
     ffmpeg -hide_banner -y -framerate "$fps" -i "$W/frames_out/%06d.jpg" -i "$f" </dev/null \
-      -vf "scale=1920:1080:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos,noise=alls=${NOISE}:allf=t" \
+      -vf "scale=${outw}:1080:flags=lanczos,noise=alls=${NOISE}:allf=t" \
       -map 0:v -map "1:a?" -c:v libx264 -crf "$CRF" -preset medium -pix_fmt yuv420p $A -f mp4 "$part" >> "$el" 2>&1 \
       || { log "ENCODE_FAIL $series/$base"; rm -f "$part"; return 0; }
     # 帧数守卫: 编码输出帧数必须≈frames_out 数, 防静默截断成短视频后误删工作目录
